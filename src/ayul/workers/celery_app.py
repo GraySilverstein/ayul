@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
+import math
 import uuid
 
 from celery import Celery
@@ -11,7 +14,17 @@ from sqlalchemy.orm import Session
 
 from ayul.core.config import get_settings
 from ayul.infrastructure.database import async_session_factory, utc_now
-from ayul.infrastructure.models import JobStatus, ProcessingJob, Scan, ScanResult, ScanStatus
+from ayul.infrastructure.models import (
+    JobStatus,
+    NormalizedMeasurement,
+    ProcessingJob,
+    Scan,
+    ScanPayloadMetadata,
+    ScanResult,
+    ScanStatus,
+)
+from ayul.infrastructure.storage import ObjectStorageError, S3ObjectStorage
+from ayul.services.longitudinal import run_longitudinal_analysis_for_user
 from ayul.workers.outbox_publisher import publish_pending_outbox_events
 
 settings = get_settings()
@@ -44,6 +57,41 @@ celery_app.conf.update(
 _sync_engine = create_engine(settings.database_url_sync, pool_pre_ping=True)
 
 
+def _extract_object_key(storage_uri: str, bucket: str) -> str:
+    prefix = f"s3://{bucket}/"
+    if storage_uri.startswith(prefix):
+        return storage_uri[len(prefix) :]
+    if storage_uri.startswith("s3://"):
+        parts = storage_uri[len("s3://") :].split("/", 1)
+        return parts[1] if len(parts) == 2 else parts[0]
+    return storage_uri
+
+
+def _parse_and_validate_measurements(raw_bytes: bytes) -> tuple[str, list[dict]]:
+    data = json.loads(raw_bytes.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("Scan payload must be a JSON object.")
+    schema_version = str(data.get("schema_version", "1.0"))
+    measurements = data.get("measurements", [])
+    if not isinstance(measurements, list) or not measurements:
+        raise ValueError("Scan payload must contain a non-empty 'measurements' list.")
+    validated: list[dict] = []
+    for item in measurements:
+        if not isinstance(item, dict):
+            raise ValueError("Each measurement entry must be a JSON object.")
+        metric = item.get("metric")
+        value = item.get("value")
+        unit = item.get("unit")
+        if not isinstance(metric, str) or not metric:
+            raise ValueError("Measurement 'metric' must be a non-empty string.")
+        if not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+            raise ValueError(f"Measurement '{metric}' value must be a finite number.")
+        if not isinstance(unit, str) or not unit:
+            raise ValueError(f"Measurement '{metric}' unit must be a non-empty string.")
+        validated.append({"metric": metric, "value": float(value), "unit": unit})
+    return schema_version, validated
+
+
 @celery_app.task(name="ayul.health.ping")
 def ping() -> dict[str, str]:
     """Lightweight worker health task."""
@@ -53,10 +101,20 @@ def ping() -> dict[str, str]:
 @celery_app.task(name="ayul.outbox.dispatch_pending")
 def dispatch_outbox() -> dict[str, int]:
     """Poll pending/expired-lease outbox events and publish to RabbitMQ."""
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+    from sqlalchemy.pool import NullPool
 
     async def _run() -> dict[str, int]:
-        async with async_session_factory() as session:
-            return await publish_pending_outbox_events(session=session, settings=get_settings())
+        cfg = get_settings()
+        local_engine = create_async_engine(cfg.database_url, poolclass=NullPool)
+        local_factory = async_sessionmaker(
+            bind=local_engine, class_=AsyncSession, expire_on_commit=False
+        )
+        try:
+            async with local_factory() as session:
+                return await publish_pending_outbox_events(session=session, settings=cfg)
+        finally:
+            await local_engine.dispose()
 
     return asyncio.run(_run())
 
@@ -64,17 +122,20 @@ def dispatch_outbox() -> dict[str, int]:
 @celery_app.task(
     name="ayul.scans.process_claimed",
     bind=True,
-    autoretry_for=(Exception,),
+    autoretry_for=(ObjectStorageError,),
     retry_backoff=True,
     max_retries=3,
 )
 def process_claimed_scan(self, scan_id: str, job_id: str, idempotency_key: str) -> dict[str, str]:
-    """Idempotently execute baseline processing for a claimed scan.
+    """Idempotently validate stored payload, persist measurements, and trigger analysis.
 
     Does not fabricate clinical interpretations; records normalized baseline metadata only.
     """
     scan_uuid = uuid.UUID(scan_id)
     job_uuid = uuid.UUID(job_id)
+    cfg = get_settings()
+    normalized_count = 0
+    owner_user_id: uuid.UUID | None = None
 
     with Session(_sync_engine) as session:
         job = session.execute(
@@ -95,11 +156,67 @@ def process_claimed_scan(self, scan_id: str, job_id: str, idempotency_key: str) 
             session.commit()
             return {"scan_id": scan_id, "job_id": job_id, "status": "failed"}
 
+        owner_user_id = scan.user_id
         now = utc_now()
         job.status = JobStatus.RUNNING
         job.attempt_count += 1
         job.started_at = job.started_at or now
         session.flush()
+
+        payload_meta = session.execute(
+            select(ScanPayloadMetadata).where(ScanPayloadMetadata.scan_id == scan_uuid)
+        ).scalar_one_or_none()
+
+        if payload_meta is not None:
+            key = _extract_object_key(payload_meta.storage_uri, cfg.s3_bucket)
+            storage = S3ObjectStorage(cfg)
+            try:
+                raw_bytes = asyncio.run(storage.get_object(key))
+            except ObjectStorageError as exc:
+                job.status = JobStatus.FAILED
+                job.last_error = f"Object storage error: {exc}"[:1000]
+                session.commit()
+                raise
+
+            actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+            if actual_sha != payload_meta.checksum_sha256:
+                job.status = JobStatus.FAILED
+                job.last_error = "Payload SHA-256 checksum mismatch."
+                session.commit()
+                return {"scan_id": scan_id, "job_id": job_id, "status": "checksum_mismatch"}
+
+            try:
+                schema_version, measurements = _parse_and_validate_measurements(raw_bytes)
+            except Exception as exc:
+                job.status = JobStatus.FAILED
+                job.last_error = f"Payload validation error: {exc}"[:1000]
+                session.commit()
+                return {"scan_id": scan_id, "job_id": job_id, "status": "validation_failed"}
+
+            for m in measurements:
+                existing_m = session.execute(
+                    select(NormalizedMeasurement).where(
+                        NormalizedMeasurement.scan_id == scan_uuid,
+                        NormalizedMeasurement.metric == m["metric"],
+                    )
+                ).scalar_one_or_none()
+                if existing_m is None:
+                    session.add(
+                        NormalizedMeasurement(
+                            user_id=scan.user_id,
+                            scan_id=scan_uuid,
+                            metric=m["metric"],
+                            value=m["value"],
+                            canonical_unit=m["unit"],
+                            original_value=m["value"],
+                            original_unit=m["unit"],
+                            captured_at=scan.captured_at,
+                            received_at=scan.received_at,
+                            source_schema_version=schema_version,
+                            quality_metadata={"checksum_verified": True},
+                        )
+                    )
+                normalized_count += 1
 
         existing_result = session.execute(
             select(ScanResult).where(ScanResult.scan_id == scan_uuid, ScanResult.version == 1)
@@ -113,7 +230,8 @@ def process_claimed_scan(self, scan_id: str, job_id: str, idempotency_key: str) 
                     summary_metrics={
                         "schema_version": scan.payload_schema_version,
                         "checksum_sha256": scan.payload_checksum_sha256,
-                        "processor": "baseline_v1",
+                        "normalized_measurement_count": normalized_count,
+                        "processor": "baseline_v2",
                     },
                     computed_at=now,
                 )
@@ -124,6 +242,28 @@ def process_claimed_scan(self, scan_id: str, job_id: str, idempotency_key: str) 
         job.completed_at = now
         job.last_error = None
         session.commit()
+
+    # Trigger versioned longitudinal analysis when measurements were persisted
+    if normalized_count > 0 and owner_user_id is not None:
+        from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+        from sqlalchemy.pool import NullPool
+
+        async def _analyze() -> None:
+            local_engine = create_async_engine(cfg.database_url, poolclass=NullPool)
+            local_factory = async_sessionmaker(
+                bind=local_engine, class_=AsyncSession, expire_on_commit=False
+            )
+            try:
+                async with local_factory() as asession:
+                    await run_longitudinal_analysis_for_user(
+                        session=asession,
+                        user_id=owner_user_id,
+                        trigger_scan_id=scan_uuid,
+                    )
+            finally:
+                await local_engine.dispose()
+
+        asyncio.run(_analyze())
 
     return {
         "scan_id": scan_id,
