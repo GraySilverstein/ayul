@@ -49,7 +49,7 @@ async def _check_rate_limit(kiosk_code: str, limit_per_minute: int) -> bool:
             await client.expire(key, 65)
         return int(count) <= limit_per_minute
     except Exception:
-        return True
+        return settings.kiosk_rate_limit_fail_open
     finally:
         await client.aclose()
 

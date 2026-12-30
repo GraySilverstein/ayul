@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import uuid
 from datetime import UTC, datetime
 
@@ -37,6 +38,13 @@ class MeasurementItem(BaseModel):
     metric: str = Field(..., min_length=1, max_length=64)
     value: float
     unit: str = Field(..., min_length=1, max_length=16)
+
+    @field_validator("value")
+    @classmethod
+    def validate_value_finite(cls, v: float) -> float:
+        if not math.isfinite(v):
+            raise ValueError("Measurement value must be a finite number (NaN/Inf rejected).")
+        return v
 
     @field_validator("unit")
     @classmethod

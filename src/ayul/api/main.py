@@ -8,6 +8,7 @@ from fastapi import FastAPI
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from starlette.responses import Response
 
+from ayul.api.claims import router as claims_router
 from ayul.api.health import router as health_router
 from ayul.api.scans import router as scans_router
 from ayul.core.config import get_settings
@@ -43,6 +44,7 @@ def create_app() -> FastAPI:
 
     app.include_router(health_router)
     app.include_router(scans_router)
+    app.include_router(claims_router)
 
     if settings.prometheus_enabled:
 

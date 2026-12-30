@@ -30,3 +30,20 @@ celery_app.conf.update(
 def ping() -> dict[str, str]:
     """Lightweight worker health task."""
     return {"status": "ok"}
+
+
+@celery_app.task(
+    name="ayul.scans.process_claimed",
+    bind=True,
+    autoretry_for=(Exception,),
+    retry_backoff=True,
+    max_retries=3,
+)
+def process_claimed_scan(self, scan_id: str, job_id: str, idempotency_key: str) -> dict[str, str]:
+    """Idempotent entry point for processing a newly claimed scan."""
+    return {
+        "scan_id": scan_id,
+        "job_id": job_id,
+        "idempotency_key": idempotency_key,
+        "status": "accepted",
+    }
