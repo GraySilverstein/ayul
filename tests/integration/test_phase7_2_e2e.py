@@ -94,17 +94,38 @@ async def test_automatic_end_to_end_pipeline() -> None:
         session.add_all([user, kiosk])
         await session.flush()
 
+        import hashlib
+        from ayul.infrastructure.models import ScanPayloadMetadata
+        from ayul.infrastructure.storage import S3ObjectStorage
+
+        raw_bytes = b'{"schema_version":"1.0","measurements":[{"metric":"heart_rate","value":72,"unit":"bpm"}]}'
+        sha = hashlib.sha256(raw_bytes).hexdigest()
+        s3_key = f"tests/72-{uuid.uuid4().hex}.json"
+        storage_uri = await S3ObjectStorage(get_settings()).put_object(
+            s3_key, raw_bytes, "application/json", sha
+        )
+
         scan = Scan(
             kiosk_id=kiosk.id,
             device_scan_id=f"dev-e2e-{uuid.uuid4().hex[:8]}",
             status=ScanStatus.RECEIVED,
             payload_schema_version="1.0",
-            payload_checksum_sha256="e2e-checksum",
+            payload_checksum_sha256=sha,
             captured_at=now,
             received_at=now,
         )
         session.add(scan)
         await session.flush()
+
+        session.add(
+            ScanPayloadMetadata(
+                scan_id=scan.id,
+                storage_uri=storage_uri,
+                content_type="application/json",
+                size_bytes=len(raw_bytes),
+                checksum_sha256=sha,
+            )
+        )
 
         claim = ScanClaim(
             scan_id=scan.id,

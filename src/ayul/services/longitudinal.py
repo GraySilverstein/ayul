@@ -96,7 +96,10 @@ async def run_longitudinal_analysis_for_user(
     pending_insights = []
 
     for metric, obs_list in sorted(by_metric.items()):
-        stats = compute_baseline(obs_list)
+        from ayul.domain.longitudinal import MIN_BASELINE_SAMPLES
+
+        eval_obs = obs_list[:-1] if len(obs_list) >= MIN_BASELINE_SAMPLES + 1 else obs_list
+        stats = compute_baseline(eval_obs)
         prev_b_ver = (
             await session.execute(
                 select(func.coalesce(func.max(PersonalBaselineModel.version), 0)).where(
@@ -106,7 +109,7 @@ async def run_longitudinal_analysis_for_user(
             )
         ).scalar_one()
         b_ver = int(prev_b_ver) + 1
-        b_watermark = compute_data_watermark(obs_list)
+        b_watermark = compute_data_watermark(eval_obs)
 
         session.add(
             PersonalBaselineModel(

@@ -208,18 +208,50 @@ async def test_process_claimed_scan_is_idempotent() -> None:
         )
     assert resp.status_code == 200
 
+    import hashlib
+    import json
+    from ayul.infrastructure.models import ScanPayloadMetadata
+    from ayul.infrastructure.storage import S3ObjectStorage
+
+    settings = get_settings()
+    storage = S3ObjectStorage(settings)
+    raw_bytes = json.dumps(
+        {
+            "schema_version": "1.0",
+            "measurements": [{"metric": "heart_rate", "value": 72, "unit": "bpm"}],
+        }
+    ).encode("utf-8")
+    sha = hashlib.sha256(raw_bytes).hexdigest()
+    key = f"tests/71-{uuid.uuid4().hex}.json"
+    storage_uri = await storage.put_object(key, raw_bytes, "application/json", sha)
+
     async with factory() as session:
+        session.add(
+            ScanPayloadMetadata(
+                scan_id=scan.id,
+                storage_uri=storage_uri,
+                content_type="application/json",
+                size_bytes=len(raw_bytes),
+                checksum_sha256=sha,
+            )
+        )
         job = (
             await session.execute(select(ProcessingJob).where(ProcessingJob.scan_id == scan.id))
         ).scalar_one()
+        await session.commit()
 
     # First execution completes job and creates ScanResult v1
-    res1 = process_claimed_scan(str(scan.id), str(job.id), job.idempotency_key)
+    res1 = await asyncio.to_thread(
+        process_claimed_scan, str(scan.id), str(job.id), job.idempotency_key
+    )
     assert res1["status"] == "completed"
 
     # Duplicate delivery returns already_completed and creates no duplicate result
-    res2 = process_claimed_scan(str(scan.id), str(job.id), job.idempotency_key)
+    res2 = await asyncio.to_thread(
+        process_claimed_scan, str(scan.id), str(job.id), job.idempotency_key
+    )
     assert res2["status"] == "already_completed"
+    await storage.delete_object(key)
 
     async with factory() as session:
         db_job = (

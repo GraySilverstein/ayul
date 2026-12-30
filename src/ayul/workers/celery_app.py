@@ -220,56 +220,72 @@ def process_claimed_scan(self, scan_id: str, job_id: str, idempotency_key: str) 
             select(ScanPayloadMetadata).where(ScanPayloadMetadata.scan_id == scan_uuid)
         ).scalar_one_or_none()
 
-        if payload_meta is not None:
-            key = _extract_object_key(payload_meta.storage_uri, cfg.s3_bucket)
-            storage = S3ObjectStorage(cfg)
-            try:
-                raw_bytes = asyncio.run(storage.get_object(key))
-            except ObjectStorageError as exc:
-                job.status = JobStatus.FAILED
-                job.last_error = f"Object storage error: {exc}"[:1000]
-                session.commit()
-                raise
+        if payload_meta is None:
+            PAYLOAD_RETRIEVAL_FAILURES.inc()
+            job.status = JobStatus.FAILED
+            job.last_error = "Missing ScanPayloadMetadata; cannot process scan without durable payload."
+            scan.status = ScanStatus.FAILED
+            session.commit()
+            return {"scan_id": scan_id, "job_id": job_id, "status": "missing_payload_metadata"}
 
-            actual_sha = hashlib.sha256(raw_bytes).hexdigest()
-            if actual_sha != payload_meta.checksum_sha256:
-                job.status = JobStatus.FAILED
-                job.last_error = "Payload SHA-256 checksum mismatch."
-                session.commit()
-                return {"scan_id": scan_id, "job_id": job_id, "status": "checksum_mismatch"}
+        key = _extract_object_key(payload_meta.storage_uri, cfg.s3_bucket)
+        storage = S3ObjectStorage(cfg)
+        try:
+            raw_bytes = asyncio.run(storage.get_object(key))
+        except ObjectStorageError as exc:
+            PAYLOAD_RETRIEVAL_FAILURES.inc()
+            job.status = JobStatus.FAILED
+            job.last_error = f"Object storage error: {exc}"[:1000]
+            session.commit()
+            raise
 
-            try:
-                schema_version, measurements = _parse_and_validate_measurements(raw_bytes)
-            except Exception as exc:
-                job.status = JobStatus.FAILED
-                job.last_error = f"Payload validation error: {exc}"[:1000]
-                session.commit()
-                return {"scan_id": scan_id, "job_id": job_id, "status": "validation_failed"}
+        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+        if actual_sha != payload_meta.checksum_sha256:
+            PAYLOAD_CHECKSUM_FAILURES.inc()
+            job.status = JobStatus.FAILED
+            job.last_error = "Payload SHA-256 checksum mismatch."
+            scan.status = ScanStatus.FAILED
+            session.commit()
+            return {"scan_id": scan_id, "job_id": job_id, "status": "checksum_mismatch"}
 
-            for m in measurements:
-                existing_m = session.execute(
-                    select(NormalizedMeasurement).where(
-                        NormalizedMeasurement.scan_id == scan_uuid,
-                        NormalizedMeasurement.metric == m["metric"],
+        try:
+            schema_version, measurements = _parse_and_validate_measurements(raw_bytes)
+        except Exception as exc:
+            PAYLOAD_VALIDATION_FAILURES.inc()
+            job.status = JobStatus.FAILED
+            job.last_error = f"Payload validation error: {exc}"[:1000]
+            scan.status = ScanStatus.FAILED
+            session.commit()
+            return {"scan_id": scan_id, "job_id": job_id, "status": "validation_failed"}
+
+        for m in measurements:
+            existing_m = session.execute(
+                select(NormalizedMeasurement).where(
+                    NormalizedMeasurement.scan_id == scan_uuid,
+                    NormalizedMeasurement.metric == m["metric"],
+                )
+            ).scalar_one_or_none()
+            if existing_m is None:
+                quality: dict[str, object] = {"checksum_verified": True}
+                if m.get("conversion"):
+                    quality["conversion"] = m["conversion"]
+                session.add(
+                    NormalizedMeasurement(
+                        user_id=scan.user_id,
+                        scan_id=scan_uuid,
+                        metric=m["metric"],
+                        value=m["value"],
+                        canonical_unit=m["unit"],
+                        original_value=m["original_value"],
+                        original_unit=m["original_unit"],
+                        captured_at=scan.captured_at,
+                        received_at=scan.received_at,
+                        source_schema_version=schema_version,
+                        quality_metadata=quality,
                     )
-                ).scalar_one_or_none()
-                if existing_m is None:
-                    session.add(
-                        NormalizedMeasurement(
-                            user_id=scan.user_id,
-                            scan_id=scan_uuid,
-                            metric=m["metric"],
-                            value=m["value"],
-                            canonical_unit=m["unit"],
-                            original_value=m["value"],
-                            original_unit=m["unit"],
-                            captured_at=scan.captured_at,
-                            received_at=scan.received_at,
-                            source_schema_version=schema_version,
-                            quality_metadata={"checksum_verified": True},
-                        )
-                    )
+                )
                 normalized_count += 1
+                NORMALIZED_MEASUREMENTS_COUNTER.inc()
 
         existing_result = session.execute(
             select(ScanResult).where(ScanResult.scan_id == scan_uuid, ScanResult.version == 1)

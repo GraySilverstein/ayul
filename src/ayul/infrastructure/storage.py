@@ -90,9 +90,15 @@ class S3ObjectStorage:
     def _delete_sync(self, key: str) -> None:
         try:
             self._client.delete_object(Bucket=self._bucket, Key=key)
-        except Exception:
-            # Best-effort cleanup for orphaned objects
-            pass
+        except Exception as exc:
+            import structlog
+
+            structlog.get_logger(__name__).warning(
+                "object_storage_delete_failed",
+                bucket=self._bucket,
+                key=key,
+                error_type=type(exc).__name__,
+            )
 
     async def put_object(
         self,
