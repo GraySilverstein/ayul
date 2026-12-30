@@ -10,6 +10,7 @@ from starlette.responses import Response
 
 from ayul.api.claims import router as claims_router
 from ayul.api.health import router as health_router
+from ayul.api.longitudinal import router as longitudinal_router
 from ayul.api.scans import router as scans_router
 from ayul.core.config import get_settings
 from ayul.infrastructure.database import engine
@@ -45,6 +46,7 @@ def create_app() -> FastAPI:
     app.include_router(health_router)
     app.include_router(scans_router)
     app.include_router(claims_router)
+    app.include_router(longitudinal_router)
 
     if settings.prometheus_enabled:
 

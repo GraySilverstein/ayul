@@ -314,3 +314,115 @@ class AuthAuditEvent(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now
     )
+
+
+class NormalizedMeasurement(Base):
+    __tablename__ = "normalized_measurements"
+    __table_args__ = (
+        UniqueConstraint("scan_id", "metric", name="uq_norm_meas_scan_metric"),
+        Index("ix_norm_meas_user_metric_captured", "user_id", "metric", desc("captured_at")),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    scan_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("scans.id", ondelete="CASCADE"), nullable=False
+    )
+    metric: Mapped[str] = mapped_column(String(64), nullable=False)
+    value: Mapped[float] = mapped_column(nullable=False)
+    canonical_unit: Mapped[str] = mapped_column(String(16), nullable=False)
+    original_value: Mapped[float] = mapped_column(nullable=False)
+    original_unit: Mapped[str] = mapped_column(String(16), nullable=False)
+    captured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    source_schema_version: Mapped[str] = mapped_column(String(32), nullable=False, default="1.0")
+    quality_metadata: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+
+
+class PersonalBaseline(Base):
+    __tablename__ = "personal_baselines"
+    __table_args__ = (
+        UniqueConstraint("user_id", "metric", "version", name="uq_baseline_user_metric_version"),
+        Index("ix_baseline_user_metric_calc", "user_id", "metric", desc("calculated_at")),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    metric: Mapped[str] = mapped_column(String(64), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    baseline_value: Mapped[float | None] = mapped_column(nullable=True)
+    dispersion_value: Mapped[float | None] = mapped_column(nullable=True)
+    method: Mapped[str] = mapped_column(String(64), nullable=False)
+    sample_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    window_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    window_end: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    data_watermark: Mapped[str] = mapped_column(String(64), nullable=False)
+    confidence: Mapped[str] = mapped_column(String(32), nullable=False)
+    algorithm_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    calculated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+
+
+class LongitudinalAnalysis(Base):
+    __tablename__ = "longitudinal_analyses"
+    __table_args__ = (
+        UniqueConstraint("user_id", "version", name="uq_analysis_user_version"),
+        Index("ix_analysis_user_generated", "user_id", desc("generated_at")),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="completed")
+    algorithm_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    window_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    window_end: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    data_watermark: Mapped[str] = mapped_column(String(64), nullable=False)
+    trigger_reason: Mapped[str] = mapped_column(String(64), nullable=False, default="new_scan")
+    trigger_scan_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("scans.id", ondelete="SET NULL"), nullable=True
+    )
+    baseline_versions: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    summary_metadata: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    generated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+
+
+class LongitudinalInsight(Base):
+    __tablename__ = "longitudinal_insights"
+    __table_args__ = (
+        Index("ix_insights_user_created", "user_id", desc("created_at")),
+        Index("ix_insights_analysis_id", "analysis_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    analysis_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("longitudinal_analyses.id", ondelete="CASCADE"), nullable=False
+    )
+    metric: Mapped[str] = mapped_column(String(64), nullable=False)
+    category: Mapped[str] = mapped_column(String(64), nullable=False)
+    severity: Mapped[str] = mapped_column(String(32), nullable=False)
+    observed_value: Mapped[float | None] = mapped_column(nullable=True)
+    baseline_value: Mapped[float | None] = mapped_column(nullable=True)
+    deviation_magnitude: Mapped[float | None] = mapped_column(nullable=True)
+    supporting_scan_ids: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
+    explanation: Mapped[str] = mapped_column(Text, nullable=False)
+    detection_rule_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    algorithm_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
