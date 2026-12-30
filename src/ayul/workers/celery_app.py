@@ -310,33 +310,210 @@ def process_claimed_scan(self, scan_id: str, job_id: str, idempotency_key: str) 
         job.status = JobStatus.COMPLETED
         job.completed_at = now
         job.last_error = None
+
+        if normalized_count > 0:
+            from ayul.infrastructure.models import AnalysisJob, OutboxEvent, OutboxStatus
+
+            analysis_idem_key = f"analysis:scan:{scan_uuid}"
+            existing_aj = session.execute(
+                select(AnalysisJob).where(AnalysisJob.idempotency_key == analysis_idem_key)
+            ).scalar_one_or_none()
+            if existing_aj is None:
+                aj_id = uuid.uuid4()
+                session.add(
+                    AnalysisJob(
+                        id=aj_id,
+                        user_id=scan.user_id,
+                        trigger_scan_id=scan_uuid,
+                        idempotency_key=analysis_idem_key,
+                        status=JobStatus.PENDING,
+                        attempt_count=0,
+                        max_retries=5,
+                        scheduled_at=now,
+                    )
+                )
+                session.add(
+                    OutboxEvent(
+                        id=uuid.uuid4(),
+                        aggregate_type="analysis_job",
+                        aggregate_id=aj_id,
+                        event_type="longitudinal.analysis.requested",
+                        payload={
+                            "analysis_job_id": str(aj_id),
+                            "user_id": str(scan.user_id),
+                            "trigger_scan_id": str(scan_uuid),
+                            "idempotency_key": analysis_idem_key,
+                        },
+                        status=OutboxStatus.PENDING,
+                        retry_count=0,
+                        max_retries=5,
+                    )
+                )
+                ANALYSIS_JOBS_CREATED.inc()
+
         session.commit()
 
-    # Trigger versioned longitudinal analysis when measurements were persisted
-    if normalized_count > 0 and owner_user_id is not None:
-        from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-        from sqlalchemy.pool import NullPool
-
-        async def _analyze() -> None:
-            local_engine = create_async_engine(cfg.database_url, poolclass=NullPool)
-            local_factory = async_sessionmaker(
-                bind=local_engine, class_=AsyncSession, expire_on_commit=False
-            )
-            try:
-                async with local_factory() as asession:
-                    await run_longitudinal_analysis_for_user(
-                        session=asession,
-                        user_id=owner_user_id,
-                        trigger_scan_id=scan_uuid,
-                    )
-            finally:
-                await local_engine.dispose()
-
-        asyncio.run(_analyze())
-
+    # Remove direct in-process call; analysis is now scheduled transactionally above via AnalysisJob + OutboxEvent.
     return {
         "scan_id": scan_id,
         "job_id": job_id,
         "idempotency_key": idempotency_key,
         "status": "completed",
     }
+
+
+ANALYSIS_JOBS_CREATED = Counter(
+    "ayul_analysis_jobs_created_total",
+    "Total durable AnalysisJob rows created",
+)
+ANALYSIS_JOBS_COMPLETED = Counter(
+    "ayul_analysis_jobs_completed_total",
+    "Total AnalysisJob executions completed",
+)
+ANALYSIS_JOBS_FAILED = Counter(
+    "ayul_analysis_jobs_failed_total",
+    "Total AnalysisJob executions failed",
+)
+ANALYSIS_JOBS_RETRIED = Counter(
+    "ayul_analysis_jobs_retried_total",
+    "Total AnalysisJob retries scheduled",
+)
+
+
+@celery_app.task(
+    name="ayul.longitudinal.process_analysis",
+    bind=True,
+    autoretry_for=(Exception,),
+    retry_backoff=True,
+    max_retries=3,
+)
+def process_analysis(
+    self,
+    analysis_job_id: str,
+    user_id: str,
+    trigger_scan_id: str | None,
+    idempotency_key: str,
+) -> dict[str, str]:
+    """Independently execute a durable longitudinal AnalysisJob."""
+    from ayul.infrastructure.models import AnalysisJob
+
+    job_uuid = uuid.UUID(analysis_job_id)
+    user_uuid = uuid.UUID(user_id)
+    trigger_uuid = uuid.UUID(trigger_scan_id) if trigger_scan_id else None
+
+    with Session(_sync_engine) as session:
+        job = session.execute(
+            select(AnalysisJob).where(AnalysisJob.id == job_uuid).with_for_update()
+        ).scalar_one_or_none()
+        if job is None:
+            return {"analysis_job_id": analysis_job_id, "status": "job_not_found"}
+
+        if job.status == JobStatus.COMPLETED:
+            return {
+                "analysis_job_id": analysis_job_id,
+                "analysis_id": str(job.analysis_id) if job.analysis_id else "",
+                "status": "already_completed",
+            }
+
+        now = utc_now()
+        job.status = JobStatus.RUNNING
+        job.attempt_count += 1
+        job.started_at = job.started_at or now
+        job.locked_at = now
+        session.commit()
+
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+    from sqlalchemy.pool import NullPool
+
+    cfg = get_settings()
+
+    async def _run_analysis() -> uuid.UUID:
+        local_engine = create_async_engine(cfg.database_url, poolclass=NullPool)
+        local_factory = async_sessionmaker(
+            bind=local_engine, class_=AsyncSession, expire_on_commit=False
+        )
+        try:
+            async with local_factory() as asession:
+                analysis = await run_longitudinal_analysis_for_user(
+                    session=asession,
+                    user_id=user_uuid,
+                    trigger_scan_id=trigger_uuid,
+                )
+                return analysis.id
+        finally:
+            await local_engine.dispose()
+
+    try:
+        analysis_id = asyncio.run(_run_analysis())
+    except Exception as exc:
+        ANALYSIS_JOBS_FAILED.inc()
+        with Session(_sync_engine) as session:
+            job = session.execute(
+                select(AnalysisJob).where(AnalysisJob.id == job_uuid).with_for_update()
+            ).scalar_one_or_none()
+            if job is not None:
+                job.status = JobStatus.FAILED
+                job.locked_at = None
+                job.last_error = f"{type(exc).__name__}: {exc}"[:1000]
+                session.commit()
+        raise
+
+    with Session(_sync_engine) as session:
+        job = session.execute(
+            select(AnalysisJob).where(AnalysisJob.id == job_uuid).with_for_update()
+        ).scalar_one_or_none()
+        if job is not None:
+            job.analysis_id = analysis_id
+            job.status = JobStatus.COMPLETED
+            job.completed_at = utc_now()
+            job.locked_at = None
+            job.last_error = None
+            session.commit()
+
+    ANALYSIS_JOBS_COMPLETED.inc()
+    return {
+        "analysis_job_id": analysis_job_id,
+        "analysis_id": str(analysis_id),
+        "idempotency_key": idempotency_key,
+        "status": "completed",
+    }
+
+
+@celery_app.task(name="ayul.longitudinal.recover_stale_jobs")
+def recover_stale_jobs(lease_timeout_seconds: int = 120) -> dict[str, int]:
+    """Recover stale RUNNING AnalysisJobs whose lease has expired."""
+    from datetime import timedelta
+
+    from ayul.infrastructure.models import AnalysisJob
+
+    cutoff = utc_now() - timedelta(seconds=lease_timeout_seconds)
+    requeued = 0
+    failed = 0
+
+    with Session(_sync_engine) as session:
+        stale = (
+            session.execute(
+                select(AnalysisJob)
+                .where(
+                    AnalysisJob.status == JobStatus.RUNNING,
+                    AnalysisJob.locked_at < cutoff,
+                )
+                .with_for_update(skip_locked=True)
+            )
+            .scalars()
+            .all()
+        )
+        for job in stale:
+            job.locked_at = None
+            if job.attempt_count >= job.max_retries:
+                job.status = JobStatus.FAILED
+                job.last_error = "Exceeded max retries after stale RUNNING lease timeout."
+                ANALYSIS_JOBS_FAILED.inc()
+                failed += 1
+            else:
+                job.status = JobStatus.PENDING
+                ANALYSIS_JOBS_RETRIED.inc()
+                requeued += 1
+        session.commit()
+
+    return {"requeued": requeued, "failed": failed}

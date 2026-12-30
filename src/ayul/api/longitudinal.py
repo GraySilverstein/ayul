@@ -278,3 +278,61 @@ async def get_analysis_detail(
             for i in insights
         ],
     }
+
+
+@router.get("/jobs", summary="List authenticated user's longitudinal analysis jobs")
+async def list_analysis_jobs(
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    from ayul.infrastructure.models import AnalysisJob
+
+    rows = (
+        await session.execute(
+            select(AnalysisJob)
+            .where(AnalysisJob.user_id == user.id)
+            .order_by(desc(AnalysisJob.created_at))
+        )
+    ).scalars().all()
+    return {
+        "items": [
+            {
+                "id": str(j.id),
+                "status": j.status.value,
+                "trigger_scan_id": str(j.trigger_scan_id) if j.trigger_scan_id else None,
+                "analysis_id": str(j.analysis_id) if j.analysis_id else None,
+                "attempt_count": j.attempt_count,
+                "last_error": j.last_error,
+                "created_at": j.created_at.isoformat(),
+                "completed_at": j.completed_at.isoformat() if j.completed_at else None,
+            }
+            for j in rows
+        ]
+    }
+
+
+@router.get("/jobs/{job_id}", summary="Get a single longitudinal analysis job (owner only)")
+async def get_analysis_job(
+    job_id: uuid.UUID,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    from ayul.infrastructure.models import AnalysisJob
+
+    job = (
+        await session.execute(select(AnalysisJob).where(AnalysisJob.id == job_id))
+    ).scalar_one_or_none()
+    if job is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Analysis job not found.")
+    if job.user_id != user.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied.")
+    return {
+        "id": str(job.id),
+        "status": job.status.value,
+        "trigger_scan_id": str(job.trigger_scan_id) if job.trigger_scan_id else None,
+        "analysis_id": str(job.analysis_id) if job.analysis_id else None,
+        "attempt_count": job.attempt_count,
+        "last_error": job.last_error,
+        "created_at": job.created_at.isoformat(),
+        "completed_at": job.completed_at.isoformat() if job.completed_at else None,
+    }
