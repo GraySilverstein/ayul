@@ -54,9 +54,11 @@ services:
     environment:
       SERVICES: s3
       AWS_DEFAULT_REGION: us-east-1
-      PERSISTENCE: "0"
+      PERSISTENCE: "1"
     ports:
       - "4566:4566"
+    volumes:
+      - localstack_data:/var/lib/localstack
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:4566/_localstack/health"]
       interval: 10s
@@ -184,3 +186,4 @@ volumes:
   postgres_data:
   redis_data:
   rabbitmq_data:
+  localstack_data:

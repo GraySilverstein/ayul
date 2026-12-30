@@ -72,6 +72,10 @@ celery_app.conf.update(
             "task": "ayul.outbox.dispatch_pending",
             "schedule": 5.0,
         },
+        "recover-stale-analysis-jobs-every-30s": {
+            "task": "ayul.longitudinal.recover_stale_jobs",
+            "schedule": 30.0,
+        },
     },
 )
 
@@ -378,14 +382,36 @@ ANALYSIS_JOBS_RETRIED = Counter(
     "ayul_analysis_jobs_retried_total",
     "Total AnalysisJob retries scheduled",
 )
+ANALYSIS_JOB_CLAIMS = Counter(
+    "ayul_analysis_job_claims_total",
+    "Total AnalysisJob atomic lease claims acquired",
+)
+ANALYSIS_JOB_CLAIM_CONFLICTS = Counter(
+    "ayul_analysis_job_claim_conflicts_total",
+    "Total AnalysisJob claim attempts rejected due to existing owner/state",
+)
+ANALYSIS_JOB_RECOVERIES = Counter(
+    "ayul_analysis_job_recoveries_total",
+    "Total stale RUNNING AnalysisJobs returned to PENDING",
+)
+ANALYSIS_JOB_EXHAUSTIONS = Counter(
+    "ayul_analysis_job_exhaustions_total",
+    "Total stale RUNNING AnalysisJobs marked FAILED after max retries",
+)
+ANALYSIS_JOB_STALE_COMPLETION_REJECTIONS = Counter(
+    "ayul_analysis_job_stale_completion_rejections_total",
+    "Total completion attempts rejected due to superseded lease token",
+)
+ANALYSIS_JOB_TX_FAILURES = Counter(
+    "ayul_analysis_job_transaction_failures_total",
+    "Total AnalysisJob atomic transaction failures/rollbacks",
+)
 
 
 @celery_app.task(
     name="ayul.longitudinal.process_analysis",
     bind=True,
-    autoretry_for=(Exception,),
-    retry_backoff=True,
-    max_retries=3,
+    max_retries=0,
 )
 def process_analysis(
     self,
@@ -394,40 +420,74 @@ def process_analysis(
     trigger_scan_id: str | None,
     idempotency_key: str,
 ) -> dict[str, str]:
-    """Independently execute a durable longitudinal AnalysisJob."""
+    """Atomically claim and execute a durable longitudinal AnalysisJob.
+
+    PostgreSQL AnalysisJob is the sole source of truth for state, lease ownership,
+    attempt counts, and completion. Analysis persistence and job completion commit
+    together in a single database transaction fenced by lease_token.
+    """
+    from sqlalchemy import func, update
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+    from sqlalchemy.pool import NullPool
+
     from ayul.infrastructure.models import AnalysisJob
 
     job_uuid = uuid.UUID(analysis_job_id)
     user_uuid = uuid.UUID(user_id)
     trigger_uuid = uuid.UUID(trigger_scan_id) if trigger_scan_id else None
+    lease_token = uuid.uuid4().hex
+    now = utc_now()
 
+    # 1. Atomic conditional claim (only PENDING jobs can be claimed)
     with Session(_sync_engine) as session:
-        job = session.execute(
-            select(AnalysisJob).where(AnalysisJob.id == job_uuid).with_for_update()
-        ).scalar_one_or_none()
-        if job is None:
-            return {"analysis_job_id": analysis_job_id, "status": "job_not_found"}
-
-        if job.status == JobStatus.COMPLETED:
-            return {
-                "analysis_job_id": analysis_job_id,
-                "analysis_id": str(job.analysis_id) if job.analysis_id else "",
-                "status": "already_completed",
-            }
-
-        now = utc_now()
-        job.status = JobStatus.RUNNING
-        job.attempt_count += 1
-        job.started_at = job.started_at or now
-        job.locked_at = now
-        session.commit()
-
-    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-    from sqlalchemy.pool import NullPool
+        claimed = session.execute(
+            update(AnalysisJob)
+            .where(
+                AnalysisJob.id == job_uuid,
+                AnalysisJob.status == JobStatus.PENDING,
+            )
+            .values(
+                status=JobStatus.RUNNING,
+                attempt_count=AnalysisJob.attempt_count + 1,
+                started_at=func.coalesce(AnalysisJob.started_at, now),
+                locked_at=now,
+                lease_token=lease_token,
+                updated_at=now,
+            )
+            .returning(
+                AnalysisJob.id,
+                AnalysisJob.attempt_count,
+                AnalysisJob.max_retries,
+                AnalysisJob.started_at,
+            )
+        ).first()
+        if claimed is not None:
+            attempt_count = int(claimed.attempt_count)
+            max_retries = int(claimed.max_retries)
+            session.commit()
+            ANALYSIS_JOB_CLAIMS.inc()
+        else:
+            session.rollback()
+            existing = session.execute(
+                select(AnalysisJob).where(AnalysisJob.id == job_uuid)
+            ).scalar_one_or_none()
+            ANALYSIS_JOB_CLAIM_CONFLICTS.inc()
+            if existing is None:
+                return {"analysis_job_id": analysis_job_id, "status": "job_not_found"}
+            if existing.status == JobStatus.COMPLETED:
+                return {
+                    "analysis_job_id": analysis_job_id,
+                    "analysis_id": str(existing.analysis_id) if existing.analysis_id else "",
+                    "status": "already_completed",
+                }
+            if existing.status == JobStatus.RUNNING:
+                return {"analysis_job_id": analysis_job_id, "status": "already_running"}
+            return {"analysis_job_id": analysis_job_id, "status": "failed_terminal"}
 
     cfg = get_settings()
 
-    async def _run_analysis() -> uuid.UUID:
+    # 2. Single atomic transaction: persist analysis/baselines/insights AND mark job COMPLETED
+    async def _execute_and_complete_atomic() -> tuple[uuid.UUID | None, bool]:
         local_engine = create_async_engine(cfg.database_url, poolclass=NullPool)
         local_factory = async_sessionmaker(
             bind=local_engine, class_=AsyncSession, expire_on_commit=False
@@ -438,37 +498,65 @@ def process_analysis(
                     session=asession,
                     user_id=user_uuid,
                     trigger_scan_id=trigger_uuid,
+                    commit=False,
                 )
-                return analysis.id
+                done_at = utc_now()
+                res = await asession.execute(
+                    update(AnalysisJob)
+                    .where(
+                        AnalysisJob.id == job_uuid,
+                        AnalysisJob.status == JobStatus.RUNNING,
+                        AnalysisJob.lease_token == lease_token,
+                    )
+                    .values(
+                        analysis_id=analysis.id,
+                        status=JobStatus.COMPLETED,
+                        completed_at=done_at,
+                        locked_at=None,
+                        lease_token=None,
+                        last_error=None,
+                        updated_at=done_at,
+                    )
+                )
+                if res.rowcount != 1:
+                    await asession.rollback()
+                    return None, False
+                await asession.commit()
+                return analysis.id, True
         finally:
             await local_engine.dispose()
 
     try:
-        analysis_id = asyncio.run(_run_analysis())
+        analysis_id, committed = asyncio.run(_execute_and_complete_atomic())
     except Exception as exc:
-        ANALYSIS_JOBS_FAILED.inc()
+        ANALYSIS_JOB_TX_FAILURES.inc()
+        new_status = JobStatus.PENDING if attempt_count < max_retries else JobStatus.FAILED
         with Session(_sync_engine) as session:
-            job = session.execute(
-                select(AnalysisJob).where(AnalysisJob.id == job_uuid).with_for_update()
-            ).scalar_one_or_none()
-            if job is not None:
-                job.status = JobStatus.FAILED
-                job.locked_at = None
-                job.last_error = f"{type(exc).__name__}: {exc}"[:1000]
-                session.commit()
+            session.execute(
+                update(AnalysisJob)
+                .where(
+                    AnalysisJob.id == job_uuid,
+                    AnalysisJob.status == JobStatus.RUNNING,
+                    AnalysisJob.lease_token == lease_token,
+                )
+                .values(
+                    status=new_status,
+                    locked_at=None,
+                    lease_token=None,
+                    last_error=f"{type(exc).__name__}: {exc}"[:1000],
+                    updated_at=utc_now(),
+                )
+            )
+            session.commit()
+        if new_status == JobStatus.FAILED:
+            ANALYSIS_JOBS_FAILED.inc()
+        else:
+            ANALYSIS_JOBS_RETRIED.inc()
         raise
 
-    with Session(_sync_engine) as session:
-        job = session.execute(
-            select(AnalysisJob).where(AnalysisJob.id == job_uuid).with_for_update()
-        ).scalar_one_or_none()
-        if job is not None:
-            job.analysis_id = analysis_id
-            job.status = JobStatus.COMPLETED
-            job.completed_at = utc_now()
-            job.locked_at = None
-            job.last_error = None
-            session.commit()
+    if not committed or analysis_id is None:
+        ANALYSIS_JOB_STALE_COMPLETION_REJECTIONS.inc()
+        return {"analysis_job_id": analysis_job_id, "status": "stale_lease_rejected"}
 
     ANALYSIS_JOBS_COMPLETED.inc()
     return {
@@ -481,7 +569,7 @@ def process_analysis(
 
 @celery_app.task(name="ayul.longitudinal.recover_stale_jobs")
 def recover_stale_jobs(lease_timeout_seconds: int = 120) -> dict[str, int]:
-    """Recover stale RUNNING AnalysisJobs whose lease has expired."""
+    """Recover stale RUNNING AnalysisJobs whose lease has expired and invalidate their lease_token."""
     from datetime import timedelta
 
     from ayul.infrastructure.models import AnalysisJob
@@ -505,13 +593,17 @@ def recover_stale_jobs(lease_timeout_seconds: int = 120) -> dict[str, int]:
         )
         for job in stale:
             job.locked_at = None
+            job.lease_token = None
+            job.updated_at = utc_now()
             if job.attempt_count >= job.max_retries:
                 job.status = JobStatus.FAILED
                 job.last_error = "Exceeded max retries after stale RUNNING lease timeout."
+                ANALYSIS_JOB_EXHAUSTIONS.inc()
                 ANALYSIS_JOBS_FAILED.inc()
                 failed += 1
             else:
                 job.status = JobStatus.PENDING
+                ANALYSIS_JOB_RECOVERIES.inc()
                 ANALYSIS_JOBS_RETRIED.inc()
                 requeued += 1
         session.commit()

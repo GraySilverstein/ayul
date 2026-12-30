@@ -40,6 +40,7 @@ async def run_longitudinal_analysis_for_user(
     user_id: uuid.UUID,
     trigger_scan_id: uuid.UUID | None = None,
     trigger_reason: str | None = None,
+    commit: bool = True,
 ) -> LongitudinalAnalysis:
     """Compute and persist a new versioned longitudinal analysis for a user.
 
@@ -175,6 +176,9 @@ async def run_longitudinal_analysis_for_user(
             )
         )
 
-    await session.commit()
-    await session.refresh(analysis)
+    if commit:
+        await session.commit()
+        await session.refresh(analysis)
+    else:
+        await session.flush()
     return analysis
