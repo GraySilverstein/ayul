@@ -53,8 +53,14 @@ class S3ObjectStorage:
             return
         try:
             self._client.head_bucket(Bucket=self._bucket)
-        except ClientError:
-            self._client.create_bucket(Bucket=self._bucket)
+        except ClientError as exc:
+            code = str(exc.response.get("Error", {}).get("Code", ""))
+            if code in {"404", "NoSuchBucket", "NotFound"}:
+                self._client.create_bucket(Bucket=self._bucket)
+            else:
+                raise ObjectStorageError(
+                    f"Cannot access bucket '{self._bucket}' (code={code}): {exc}"
+                ) from exc
         self._bucket_ready = True
 
     def _put_sync(self, key: str, data: bytes, content_type: str, expected_sha256: str) -> str:

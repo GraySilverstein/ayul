@@ -6,7 +6,9 @@ import time
 import uuid
 
 import redis.asyncio as aioredis
+import structlog
 from fastapi import Depends, Header, HTTPException, Request, status
+from prometheus_client import Counter
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -14,6 +16,13 @@ from ayul.core.config import get_settings
 from ayul.domain.security import verify_secret
 from ayul.infrastructure.database import get_db_session
 from ayul.infrastructure.models import AuthAuditEvent, Kiosk
+
+logger = structlog.get_logger(__name__)
+
+RATE_LIMIT_ERROR_COUNTER = Counter(
+    "ayul_kiosk_rate_limit_errors_total",
+    "Total Redis rate-limit check failures",
+)
 
 
 async def _record_audit_event(
@@ -38,7 +47,7 @@ async def _record_audit_event(
 
 
 async def _check_rate_limit(kiosk_code: str, limit_per_minute: int) -> bool:
-    """Return True if within limit, False if rate-limited. Fails open if Redis is unavailable."""
+    """Check per-kiosk rate limit using Redis. Policy on Redis error is configurable."""
     settings = get_settings()
     bucket = int(time.time() // 60)
     key = f"ayul:rl:kiosk:{kiosk_code}:{bucket}"
@@ -48,7 +57,14 @@ async def _check_rate_limit(kiosk_code: str, limit_per_minute: int) -> bool:
         if count == 1:
             await client.expire(key, 65)
         return int(count) <= limit_per_minute
-    except Exception:
+    except Exception as exc:
+        RATE_LIMIT_ERROR_COUNTER.inc()
+        logger.warning(
+            "kiosk_rate_limit_redis_error",
+            kiosk_code=kiosk_code,
+            fail_open=settings.kiosk_rate_limit_fail_open,
+            error_type=type(exc).__name__,
+        )
         return settings.kiosk_rate_limit_fail_open
     finally:
         await client.aclose()

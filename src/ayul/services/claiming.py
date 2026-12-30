@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from dataclasses import dataclass
 
@@ -23,13 +24,15 @@ from ayul.infrastructure.models import (
     User,
 )
 
+IDEMPOTENCY_KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+
 
 class ClaimNotFoundError(Exception):
     """Raised when the presented QR token does not match any claim."""
 
 
 class ClaimExpiredError(Exception):
-    """Raised when the QR claim token has expired according to database time."""
+    """Raised when the QR claim token has expired according to database clock_timestamp()."""
 
 
 class ClaimConflictError(Exception):
@@ -37,7 +40,7 @@ class ClaimConflictError(Exception):
 
 
 class IdempotencyConflictError(Exception):
-    """Raised when an Idempotency-Key is reused with a different request fingerprint."""
+    """Raised when an Idempotency-Key is invalid or reused with a different request fingerprint."""
 
 
 @dataclass(frozen=True)
@@ -46,6 +49,35 @@ class ClaimResult:
     ownership: str
     processing_status: str
     results_url: str
+
+
+async def _load_idempotency_result(
+    session: AsyncSession,
+    user_id: uuid.UUID,
+    idempotency_key: str,
+    request_fingerprint: str,
+) -> ClaimResult | None:
+    existing = (
+        await session.execute(
+            select(IdempotencyRecord).where(
+                IdempotencyRecord.user_id == user_id,
+                IdempotencyRecord.key == idempotency_key,
+            )
+        )
+    ).scalar_one_or_none()
+    if existing is None:
+        return None
+    if existing.request_fingerprint != request_fingerprint:
+        raise IdempotencyConflictError(
+            "Idempotency-Key has already been used with a different request."
+        )
+    body = existing.response_body
+    return ClaimResult(
+        scan_id=uuid.UUID(body["scan_id"]),
+        ownership=body["ownership"],
+        processing_status=body["processing_status"],
+        results_url=body["results_url"],
+    )
 
 
 async def claim_scan_by_qr_token(
@@ -64,33 +96,18 @@ async def claim_scan_by_qr_token(
     token_hash = hash_secret(qr_token)
     request_fingerprint = hash_secret(f"claim:{user_id}:{token_hash}")
 
-    # 1. Check existing idempotency record first
-    if idempotency_key:
-        existing_idem = (
-            await session.execute(
-                select(IdempotencyRecord).where(
-                    IdempotencyRecord.user_id == user_id,
-                    IdempotencyRecord.key == idempotency_key,
-                )
+    if idempotency_key is not None:
+        if not IDEMPOTENCY_KEY_RE.match(idempotency_key):
+            raise IdempotencyConflictError(
+                "Invalid Idempotency-Key format (must be 1-128 chars of [A-Za-z0-9._:-])."
             )
-        ).scalar_one_or_none()
-        if existing_idem is not None:
-            if existing_idem.request_fingerprint != request_fingerprint:
-                raise IdempotencyConflictError(
-                    "Idempotency-Key has already been used with a different request."
-                )
-            body = existing_idem.response_body
-            return ClaimResult(
-                scan_id=uuid.UUID(body["scan_id"]),
-                ownership=body["ownership"],
-                processing_status=body["processing_status"],
-                results_url=body["results_url"],
-            )
+        cached = await _load_idempotency_result(
+            session, user_id, idempotency_key, request_fingerprint
+        )
+        if cached is not None:
+            return cached
 
-    # 2. Fetch database current UTC time for authoritative expiry check
-    db_now = (await session.execute(select(func.now()))).scalar_one()
-
-    # 3. Lock the claim row FOR UPDATE
+    # Acquire claim row lock FIRST before checking authoritative wall-clock time.
     claim = (
         await session.execute(
             select(ScanClaim)
@@ -102,7 +119,9 @@ async def claim_scan_by_qr_token(
     if claim is None:
         raise ClaimNotFoundError("Invalid QR claim token.")
 
-    # 4. If already claimed by the same user, allow idempotent recovery if key matches
+    # Use PostgreSQL clock_timestamp() AFTER acquiring the row lock so wait time counts.
+    db_now = (await session.execute(select(func.clock_timestamp()))).scalar_one()
+
     if claim.status == ClaimStatus.CLAIMED:
         if claim.claimed_by_user_id == user_id:
             result = ClaimResult(
@@ -115,7 +134,16 @@ async def claim_scan_by_qr_token(
                 await _save_idempotency_record(
                     session, user_id, idempotency_key, request_fingerprint, result
                 )
-                await session.commit()
+                try:
+                    await session.commit()
+                except IntegrityError:
+                    await session.rollback()
+                    winner = await _load_idempotency_result(
+                        session, user_id, idempotency_key, request_fingerprint
+                    )
+                    if winner is not None:
+                        return winner
+                    raise
             return result
         raise ClaimConflictError("Scan has already been claimed by another user.")
 
@@ -127,7 +155,6 @@ async def claim_scan_by_qr_token(
         await session.commit()
         raise ClaimExpiredError("QR claim token has expired.")
 
-    # 5. Lock the scan row FOR UPDATE
     scan = (
         await session.execute(
             select(Scan).where(Scan.id == claim.scan_id).with_for_update()
@@ -140,7 +167,6 @@ async def claim_scan_by_qr_token(
     if scan.user_id is not None and scan.user_id != user_id:
         raise ClaimConflictError("Scan is already owned by another user.")
 
-    # 6. Atomically mutate ownership, token, job, outbox event, and idempotency record
     scan_id = scan.id
     scan.user_id = user_id
     scan.status = ScanStatus.CLAIMED
@@ -194,6 +220,12 @@ async def claim_scan_by_qr_token(
         await session.commit()
     except IntegrityError as exc:
         await session.rollback()
+        if idempotency_key:
+            winner = await _load_idempotency_result(
+                session, user_id, idempotency_key, request_fingerprint
+            )
+            if winner is not None:
+                return winner
         raise ClaimConflictError("Concurrent claim conflict. Please retry.") from exc
 
     return result

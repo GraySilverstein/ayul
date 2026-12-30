@@ -50,9 +50,10 @@ class Settings(BaseSettings):
 
     # Kiosk ingestion & QR claims
     kiosk_rate_limit_per_minute: int = 60
-    kiosk_rate_limit_fail_open: bool = True
+    kiosk_rate_limit_fail_open: bool = False
     qr_token_ttl_seconds: int = 120
     outbox_max_retries: int = 5
+    outbox_lease_seconds: int = 60
 
     # Observability
     otel_service_name: str = "ayul-api"
