@@ -727,12 +727,31 @@ ANALYSIS_DUE_DISPATCHES = Counter(
     "ayul_analysis_due_dispatches_total",
     "Total due PENDING AnalysisJobs dispatched to outbox",
 )
+ANALYSIS_DUPLICATE_DISPATCH_SUPPRESSED = Counter(
+    "ayul_analysis_duplicate_dispatch_suppressed_total",
+    "Total duplicate due-job dispatches suppressed via dispatched_generation",
+)
+
+
+def compute_retry_backoff_seconds(attempt_count: int, cfg: object | None = None) -> int:
+    """Compute bounded exponential retry delay from Settings."""
+    s = cfg if cfg is not None else get_settings()
+    base = int(getattr(s, "analysis_retry_base_delay_seconds", 5))
+    cap = int(getattr(s, "analysis_retry_max_delay_seconds", 300))
+    return min((2 ** max(attempt_count, 0)) * base, cap)
 
 
 @celery_app.task(name="ayul.longitudinal.dispatch_due_jobs")
 def dispatch_due_jobs(batch_size: int = 20) -> dict[str, int]:
-    """Select due PENDING AnalysisJobs (scheduled_at <= now) and ensure one pending OutboxEvent exists."""
-    from ayul.infrastructure.models import AnalysisJob, OutboxEvent, OutboxStatus
+    """Select due PENDING AnalysisJobs whose current execution_generation has not yet been dispatched.
+
+    Setting dispatched_generation = execution_generation ensures that even after an
+    OutboxEvent transitions from PENDING -> PUBLISHED, subsequent dispatcher runs will
+    never create duplicate events for the same generation.
+    """
+    from sqlalchemy import or_
+
+    from ayul.infrastructure.models import AnalysisJob
 
     now = utc_now()
     dispatched = 0
@@ -744,6 +763,10 @@ def dispatch_due_jobs(batch_size: int = 20) -> dict[str, int]:
                 .where(
                     AnalysisJob.status == JobStatus.PENDING,
                     AnalysisJob.scheduled_at <= now,
+                    or_(
+                        AnalysisJob.dispatched_generation.is_(None),
+                        AnalysisJob.dispatched_generation < AnalysisJob.execution_generation,
+                    ),
                 )
                 .order_by(AnalysisJob.scheduled_at.asc())
                 .limit(batch_size)
@@ -753,24 +776,18 @@ def dispatch_due_jobs(batch_size: int = 20) -> dict[str, int]:
             .all()
         )
         for job in due_jobs:
-            existing_ev = session.execute(
-                select(OutboxEvent.id).where(
-                    OutboxEvent.aggregate_id == job.id,
-                    OutboxEvent.event_type == "longitudinal.analysis.requested",
-                    OutboxEvent.status == OutboxStatus.PENDING,
-                )
-            ).scalar_one_or_none()
-            if existing_ev is None:
-                _enqueue_analysis_retry_outbox(
-                    session,
-                    job_id=job.id,
-                    user_id=job.user_id,
-                    trigger_scan_id=job.trigger_scan_id,
-                    idempotency_key=job.idempotency_key,
-                    attempt_count=job.attempt_count,
-                )
-                ANALYSIS_DUE_DISPATCHES.inc()
-                dispatched += 1
+            job.dispatched_generation = job.execution_generation
+            job.updated_at = now
+            _enqueue_analysis_retry_outbox(
+                session,
+                job_id=job.id,
+                user_id=job.user_id,
+                trigger_scan_id=job.trigger_scan_id,
+                idempotency_key=job.idempotency_key,
+                attempt_count=job.execution_generation,
+            )
+            ANALYSIS_DUE_DISPATCHES.inc()
+            dispatched += 1
         session.commit()
 
     return {"dispatched": dispatched}
