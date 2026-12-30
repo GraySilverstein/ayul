@@ -9,6 +9,7 @@ import math
 import uuid
 
 from celery import Celery
+from prometheus_client import Counter
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
@@ -28,6 +29,26 @@ from ayul.services.longitudinal import run_longitudinal_analysis_for_user
 from ayul.workers.outbox_publisher import publish_pending_outbox_events
 
 settings = get_settings()
+
+PAYLOAD_RETRIEVAL_FAILURES = Counter(
+    "ayul_payload_retrieval_failures_total",
+    "Total payload retrieval failures from object storage",
+)
+PAYLOAD_CHECKSUM_FAILURES = Counter(
+    "ayul_payload_checksum_failures_total",
+    "Total payload SHA-256 checksum mismatches",
+)
+PAYLOAD_VALIDATION_FAILURES = Counter(
+    "ayul_payload_validation_failures_total",
+    "Total payload schema/unit/value validation failures",
+)
+NORMALIZED_MEASUREMENTS_COUNTER = Counter(
+    "ayul_normalized_measurements_total",
+    "Total normalized measurements persisted",
+)
+
+SUPPORTED_SCHEMA_VERSIONS = frozenset({"1.0"})
+SUPPORTED_UNITS = frozenset({"bpm", "mmHg", "C", "F", "percent", "kg", "cm", "mg/dL", "score"})
 
 celery_app = Celery(
     "ayul",
@@ -67,28 +88,60 @@ def _extract_object_key(storage_uri: str, bucket: str) -> str:
     return storage_uri
 
 
+def _normalize_unit(value: float, unit: str) -> tuple[float, str, str | None]:
+    """Convert supported non-canonical units to canonical units.
+
+    Currently converts Fahrenheit ('F') to Celsius ('C').
+    Returns (canonical_value, canonical_unit, conversion_note).
+    """
+    if unit == "F":
+        celsius = round((value - 32.0) * (5.0 / 9.0), 4)
+        return celsius, "C", "F_to_C"
+    return value, unit, None
+
+
 def _parse_and_validate_measurements(raw_bytes: bytes) -> tuple[str, list[dict]]:
     data = json.loads(raw_bytes.decode("utf-8"))
     if not isinstance(data, dict):
         raise ValueError("Scan payload must be a JSON object.")
-    schema_version = str(data.get("schema_version", "1.0"))
+    schema_version = str(data.get("schema_version", ""))
+    if schema_version not in SUPPORTED_SCHEMA_VERSIONS:
+        raise ValueError(
+            f"Unsupported schema_version '{schema_version}'. "
+            f"Supported: {sorted(SUPPORTED_SCHEMA_VERSIONS)}"
+        )
     measurements = data.get("measurements", [])
     if not isinstance(measurements, list) or not measurements:
         raise ValueError("Scan payload must contain a non-empty 'measurements' list.")
     validated: list[dict] = []
+    seen_metrics: set[str] = set()
     for item in measurements:
         if not isinstance(item, dict):
             raise ValueError("Each measurement entry must be a JSON object.")
         metric = item.get("metric")
         value = item.get("value")
         unit = item.get("unit")
-        if not isinstance(metric, str) or not metric:
-            raise ValueError("Measurement 'metric' must be a non-empty string.")
-        if not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        if not isinstance(metric, str) or not metric or len(metric) > 64:
+            raise ValueError("Measurement 'metric' must be a non-empty string (<=64 chars).")
+        if metric in seen_metrics:
+            raise ValueError(f"Duplicate metric '{metric}' in scan payload.")
+        seen_metrics.add(metric)
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(float(value)):
             raise ValueError(f"Measurement '{metric}' value must be a finite number.")
-        if not isinstance(unit, str) or not unit:
-            raise ValueError(f"Measurement '{metric}' unit must be a non-empty string.")
-        validated.append({"metric": metric, "value": float(value), "unit": unit})
+        if not isinstance(unit, str) or unit not in SUPPORTED_UNITS:
+            raise ValueError(f"Unsupported unit '{unit}' for metric '{metric}'.")
+        orig_val = float(value)
+        canon_val, canon_unit, conversion = _normalize_unit(orig_val, unit)
+        validated.append(
+            {
+                "metric": metric,
+                "value": canon_val,
+                "unit": canon_unit,
+                "original_value": orig_val,
+                "original_unit": unit,
+                "conversion": conversion,
+            }
+        )
     return schema_version, validated
 
 
