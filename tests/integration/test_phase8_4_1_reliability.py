@@ -149,10 +149,15 @@ async def test_failed_job_not_silently_restarted_and_lease_token_cleared_on_reco
         )
         session.add_all([failed_job, stale_job])
         await session.commit()
-        user_id, failed_id, stale_id = user.id, failed_job.id, stale_job.id
+        user_id, failed_id, failed_idem, stale_id = (
+            user.id,
+            failed_job.id,
+            failed_job.idempotency_key,
+            stale_job.id,
+        )
 
     res = await asyncio.to_thread(
-        process_analysis, str(failed_id), str(user_id), None, "unused"
+        process_analysis, str(failed_id), str(user_id), None, failed_idem
     )
     assert res["status"] == "failed_terminal"
 

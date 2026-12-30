@@ -406,6 +406,63 @@ ANALYSIS_JOB_TX_FAILURES = Counter(
     "ayul_analysis_job_transaction_failures_total",
     "Total AnalysisJob atomic transaction failures/rollbacks",
 )
+ANALYSIS_RETRY_EVENTS_CREATED = Counter(
+    "ayul_analysis_retry_events_created_total",
+    "Total durable retry OutboxEvents created for AnalysisJobs",
+)
+ANALYSIS_EVENT_IDENTITY_MISMATCHES = Counter(
+    "ayul_analysis_event_identity_mismatches_total",
+    "Total analysis events rejected due to mismatched job identity fields",
+)
+ANALYSIS_PERMANENT_FAILURES = Counter(
+    "ayul_analysis_permanent_failures_total",
+    "Total permanent AnalysisJob failures (not retried)",
+)
+ANALYSIS_TRANSIENT_FAILURES = Counter(
+    "ayul_analysis_transient_failures_total",
+    "Total transient AnalysisJob failures eligible for retry",
+)
+
+
+class PermanentAnalysisError(Exception):
+    """Raised for non-retryable data-integrity or configuration failures."""
+
+
+def _is_permanent_failure(exc: Exception) -> bool:
+    return isinstance(exc, (PermanentAnalysisError, ValueError, KeyError, TypeError))
+
+
+def _enqueue_analysis_retry_outbox(
+    session: Session,
+    *,
+    job_id: uuid.UUID,
+    user_id: uuid.UUID,
+    trigger_scan_id: uuid.UUID | None,
+    idempotency_key: str,
+    attempt_count: int,
+) -> None:
+    """Insert a durable retry OutboxEvent inside the caller's transaction."""
+    from ayul.infrastructure.models import OutboxEvent, OutboxStatus
+
+    session.add(
+        OutboxEvent(
+            id=uuid.uuid4(),
+            aggregate_type="analysis_job",
+            aggregate_id=job_id,
+            event_type="longitudinal.analysis.requested",
+            payload={
+                "analysis_job_id": str(job_id),
+                "user_id": str(user_id),
+                "trigger_scan_id": str(trigger_scan_id) if trigger_scan_id else None,
+                "idempotency_key": idempotency_key,
+                "retry_attempt": attempt_count,
+            },
+            status=OutboxStatus.PENDING,
+            retry_count=0,
+            max_retries=5,
+        )
+    )
+    ANALYSIS_RETRY_EVENTS_CREATED.inc()
 
 
 @celery_app.task(
@@ -422,10 +479,12 @@ def process_analysis(
 ) -> dict[str, str]:
     """Atomically claim and execute a durable longitudinal AnalysisJob.
 
-    PostgreSQL AnalysisJob is the sole source of truth for state, lease ownership,
-    attempt counts, and completion. Analysis persistence and job completion commit
-    together in a single database transaction fenced by lease_token.
+    PostgreSQL AnalysisJob is the sole source of truth for state, identity, lease
+    ownership, attempt counts, and completion. Analysis persistence and job completion
+    commit together in a single database transaction fenced by lease_token.
     """
+    from datetime import timedelta
+
     from sqlalchemy import func, update
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
     from sqlalchemy.pool import NullPool
@@ -438,8 +497,23 @@ def process_analysis(
     lease_token = uuid.uuid4().hex
     now = utc_now()
 
-    # 1. Atomic conditional claim (only PENDING jobs can be claimed)
+    # 1. Verify event identity against authoritative AnalysisJob, then atomically claim
     with Session(_sync_engine) as session:
+        existing_check = session.execute(
+            select(AnalysisJob).where(AnalysisJob.id == job_uuid)
+        ).scalar_one_or_none()
+        if existing_check is None:
+            ANALYSIS_JOB_CLAIM_CONFLICTS.inc()
+            return {"analysis_job_id": analysis_job_id, "status": "job_not_found"}
+
+        if (
+            existing_check.user_id != user_uuid
+            or existing_check.trigger_scan_id != trigger_uuid
+            or existing_check.idempotency_key != idempotency_key
+        ):
+            ANALYSIS_EVENT_IDENTITY_MISMATCHES.inc()
+            return {"analysis_job_id": analysis_job_id, "status": "event_identity_mismatch"}
+
         claimed = session.execute(
             update(AnalysisJob)
             .where(
@@ -530,9 +604,14 @@ def process_analysis(
         analysis_id, committed = asyncio.run(_execute_and_complete_atomic())
     except Exception as exc:
         ANALYSIS_JOB_TX_FAILURES.inc()
-        new_status = JobStatus.PENDING if attempt_count < max_retries else JobStatus.FAILED
+        permanent = _is_permanent_failure(exc)
+        can_retry = (not permanent) and (attempt_count < max_retries)
+        new_status = JobStatus.PENDING if can_retry else JobStatus.FAILED
+        backoff_seconds = min((2**attempt_count) * 5, 300)
+        fail_now = utc_now()
+
         with Session(_sync_engine) as session:
-            session.execute(
+            upd = session.execute(
                 update(AnalysisJob)
                 .where(
                     AnalysisJob.id == job_uuid,
@@ -543,15 +622,31 @@ def process_analysis(
                     status=new_status,
                     locked_at=None,
                     lease_token=None,
+                    scheduled_at=fail_now + timedelta(seconds=backoff_seconds) if can_retry else fail_now,
                     last_error=f"{type(exc).__name__}: {exc}"[:1000],
-                    updated_at=utc_now(),
+                    updated_at=fail_now,
                 )
             )
+            if upd.rowcount == 1 and can_retry:
+                _enqueue_analysis_retry_outbox(
+                    session,
+                    job_id=job_uuid,
+                    user_id=user_uuid,
+                    trigger_scan_id=trigger_uuid,
+                    idempotency_key=idempotency_key,
+                    attempt_count=attempt_count,
+                )
             session.commit()
-        if new_status == JobStatus.FAILED:
+
+        if permanent:
+            ANALYSIS_PERMANENT_FAILURES.inc()
             ANALYSIS_JOBS_FAILED.inc()
-        else:
+        elif can_retry:
+            ANALYSIS_TRANSIENT_FAILURES.inc()
             ANALYSIS_JOBS_RETRIED.inc()
+        else:
+            ANALYSIS_TRANSIENT_FAILURES.inc()
+            ANALYSIS_JOBS_FAILED.inc()
         raise
 
     if not committed or analysis_id is None:
@@ -569,12 +664,13 @@ def process_analysis(
 
 @celery_app.task(name="ayul.longitudinal.recover_stale_jobs")
 def recover_stale_jobs(lease_timeout_seconds: int = 120) -> dict[str, int]:
-    """Recover stale RUNNING AnalysisJobs whose lease has expired and invalidate their lease_token."""
+    """Recover stale RUNNING AnalysisJobs, invalidate leases, and enqueue durable retry events."""
     from datetime import timedelta
 
     from ayul.infrastructure.models import AnalysisJob
 
-    cutoff = utc_now() - timedelta(seconds=lease_timeout_seconds)
+    now = utc_now()
+    cutoff = now - timedelta(seconds=lease_timeout_seconds)
     requeued = 0
     failed = 0
 
@@ -594,7 +690,7 @@ def recover_stale_jobs(lease_timeout_seconds: int = 120) -> dict[str, int]:
         for job in stale:
             job.locked_at = None
             job.lease_token = None
-            job.updated_at = utc_now()
+            job.updated_at = now
             if job.attempt_count >= job.max_retries:
                 job.status = JobStatus.FAILED
                 job.last_error = "Exceeded max retries after stale RUNNING lease timeout."
@@ -603,6 +699,15 @@ def recover_stale_jobs(lease_timeout_seconds: int = 120) -> dict[str, int]:
                 failed += 1
             else:
                 job.status = JobStatus.PENDING
+                job.scheduled_at = now
+                _enqueue_analysis_retry_outbox(
+                    session,
+                    job_id=job.id,
+                    user_id=job.user_id,
+                    trigger_scan_id=job.trigger_scan_id,
+                    idempotency_key=job.idempotency_key,
+                    attempt_count=job.attempt_count,
+                )
                 ANALYSIS_JOB_RECOVERIES.inc()
                 ANALYSIS_JOBS_RETRIED.inc()
                 requeued += 1
