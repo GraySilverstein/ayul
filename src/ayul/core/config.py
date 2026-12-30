@@ -41,6 +41,17 @@ class Settings(BaseSettings):
     celery_broker_url: str = "amqp://ayul:ayul_dev_password@rabbitmq:5672//"
     celery_result_backend: str = "redis://redis:6379/1"
 
+    # Object Storage (S3-compatible / MinIO)
+    s3_endpoint_url: str = "http://minio:9000"
+    s3_access_key: str = "ayul_minio"
+    s3_secret_key: str = "ayul_minio_password"
+    s3_bucket: str = "ayul-scans"
+    s3_region: str = "us-east-1"
+
+    # Kiosk ingestion & QR claims
+    kiosk_rate_limit_per_minute: int = 60
+    qr_token_ttl_seconds: int = 120
+
     # Observability
     otel_service_name: str = "ayul-api"
     otel_exporter_otlp_endpoint: str = ""
