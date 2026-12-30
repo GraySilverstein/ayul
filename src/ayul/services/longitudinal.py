@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from collections import defaultdict
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ayul.domain.longitudinal import (
@@ -27,6 +28,12 @@ from ayul.infrastructure.models import (
 )
 
 
+def _user_lock_key(user_id: uuid.UUID) -> int:
+    """Derive a signed 64-bit integer advisory lock key from a user UUID."""
+    digest = hashlib.sha256(f"ayul:longitudinal:{user_id}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], byteorder="big", signed=True)
+
+
 async def run_longitudinal_analysis_for_user(
     *,
     session: AsyncSession,
@@ -36,8 +43,14 @@ async def run_longitudinal_analysis_for_user(
 ) -> LongitudinalAnalysis:
     """Compute and persist a new versioned longitudinal analysis for a user.
 
+    Serializes concurrent runs per user with PostgreSQL pg_advisory_xact_lock.
     Never overwrites historical analyses or baseline versions.
     """
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(:key)"),
+        {"key": _user_lock_key(user_id)},
+    )
+
     rows = (
         await session.execute(
             select(NormalizedMeasurement)
@@ -54,6 +67,8 @@ async def run_longitudinal_analysis_for_user(
             value=float(r.value),
             unit=r.canonical_unit,
             captured_at=r.captured_at,
+            metric=r.metric,
+            source_schema_version=r.source_schema_version,
         )
         by_metric[r.metric].append(obs)
         all_obs.append(obs)

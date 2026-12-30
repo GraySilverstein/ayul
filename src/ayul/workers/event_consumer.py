@@ -126,7 +126,7 @@ async def run_consumer() -> None:
 
     connection = await aio_pika.connect_robust(settings.rabbitmq_url)
     async with connection:
-        channel = await connection.channel()
+        channel = await connection.channel(publisher_confirms=True)
         await channel.set_qos(prefetch_count=10)
         await channel.declare_queue(DLQ_QUEUE_NAME, durable=True)
         queue = await channel.declare_queue(OUTBOX_QUEUE_NAME, durable=True)

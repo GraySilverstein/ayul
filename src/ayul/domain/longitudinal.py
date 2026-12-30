@@ -7,11 +7,12 @@ history, NOT clinical reference ranges or medical diagnoses.
 from __future__ import annotations
 
 import hashlib
+import json
 import statistics
 from dataclasses import dataclass
 from datetime import datetime
 
-ALGORITHM_VERSION = "longitudinal-v1.0"
+ALGORITHM_VERSION = "longitudinal-v1.1"
 MIN_BASELINE_SAMPLES = 3
 
 
@@ -21,6 +22,8 @@ class Observation:
     value: float
     unit: str
     captured_at: datetime
+    metric: str = ""
+    source_schema_version: str = "1.0"
 
 
 @dataclass(frozen=True)
@@ -49,10 +52,28 @@ class InsightCandidate:
 
 
 def compute_data_watermark(observations: list[Observation]) -> str:
-    """Compute a deterministic SHA-256 watermark over chronologically ordered observations."""
-    ordered = sorted(observations, key=lambda o: (o.captured_at, o.scan_id))
-    parts = [f"{o.scan_id}:{o.captured_at.isoformat()}:{o.value:.6f}:{o.unit}" for o in ordered]
-    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
+    """Compute a deterministic SHA-256 watermark over canonically sorted observations.
+
+    Includes: scan_id, metric, normalized value, canonical unit, captured_at,
+    and source_schema_version so any change alters the fingerprint.
+    """
+    ordered = sorted(
+        observations,
+        key=lambda o: (o.captured_at, o.metric, o.scan_id, o.unit, o.value),
+    )
+    records = [
+        {
+            "scan_id": o.scan_id,
+            "metric": o.metric,
+            "value": round(float(o.value), 6),
+            "unit": o.unit,
+            "captured_at": o.captured_at.isoformat(),
+            "schema_version": o.source_schema_version,
+        }
+        for o in ordered
+    ]
+    serialized = json.dumps(records, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(serialized).hexdigest()
 
 
 def is_late_arriving(new_captured_at: datetime, existing_max_captured_at: datetime | None) -> bool:
@@ -111,13 +132,22 @@ def detect_changes(
     baseline: BaselineStats,
     analysis_version: int,
 ) -> list[InsightCandidate]:
-    """Compare ordered observations against the personal baseline to produce explainable insights."""
+    """Compare the latest observation against a prior-only baseline (no self-leakage).
+
+    When at least MIN_BASELINE_SAMPLES + 1 observations exist, the evaluation
+    baseline is computed from observations[:-1] so an extreme new observation
+    cannot contaminate the baseline used to evaluate itself.
+    """
     ordered = sorted(observations, key=lambda o: (o.captured_at, o.scan_id))
     if not ordered:
         return []
 
     latest = ordered[-1]
-    if baseline.baseline_value is None or baseline.sample_count < MIN_BASELINE_SAMPLES:
+    eval_baseline = baseline
+    if len(ordered) >= MIN_BASELINE_SAMPLES + 1:
+        eval_baseline = compute_baseline(ordered[:-1])
+
+    if eval_baseline.baseline_value is None or eval_baseline.sample_count < MIN_BASELINE_SAMPLES:
         return [
             InsightCandidate(
                 metric=metric,
@@ -128,7 +158,7 @@ def detect_changes(
                 deviation_magnitude=None,
                 supporting_scan_ids=[o.scan_id for o in ordered],
                 explanation=(
-                    f"Only {baseline.sample_count} observation(s) recorded for '{metric}'. "
+                    f"Only {eval_baseline.sample_count} prior observation(s) recorded for '{metric}'. "
                     f"At least {MIN_BASELINE_SAMPLES} are required to establish a personal baseline "
                     f"(analysis v{analysis_version}, {ALGORITHM_VERSION})."
                 ),
@@ -136,9 +166,9 @@ def detect_changes(
             )
         ]
 
-    base_val = baseline.baseline_value
+    base_val = eval_baseline.baseline_value
     # Robust scale from MAD (1.4826 * MAD approximates SD for normal distributions)
-    scale = (baseline.dispersion_value or 0.0) * 1.4826
+    scale = (eval_baseline.dispersion_value or 0.0) * 1.4826
     if scale < 1e-6:
         scale = max(abs(base_val) * 0.05, 1.0)
 
@@ -166,7 +196,7 @@ def detect_changes(
                     explanation=(
                         f"The last 2 recorded '{metric}' observations ({prev.value:.2f} and "
                         f"{latest.value:.2f} {latest.unit}) are persistently {direction} the "
-                        f"personal baseline median of {base_val:.2f} {latest.unit} "
+                        f"prior personal baseline median of {base_val:.2f} {latest.unit} "
                         f"(latest z={latest_z:+.2f}, rule=rule.persistent_deviation.v1, "
                         f"analysis v{analysis_version}, {ALGORITHM_VERSION})."
                     ),
@@ -187,7 +217,7 @@ def detect_changes(
                 supporting_scan_ids=[latest.scan_id],
                 explanation=(
                     f"Latest recorded '{metric}' ({latest.value:.2f} {latest.unit}) is {direction} "
-                    f"the personal baseline median of {base_val:.2f} {latest.unit} "
+                    f"the prior personal baseline median of {base_val:.2f} {latest.unit} "
                     f"(robust z={latest_z:+.2f}, rule=rule.significant_deviation.v1, "
                     f"analysis v{analysis_version}, {ALGORITHM_VERSION})."
                 ),
@@ -206,7 +236,7 @@ def detect_changes(
             supporting_scan_ids=[latest.scan_id],
             explanation=(
                 f"Latest recorded '{metric}' ({latest.value:.2f} {latest.unit}) is consistent with "
-                f"the personal baseline median of {base_val:.2f} {latest.unit} "
+                f"the prior personal baseline median of {base_val:.2f} {latest.unit} "
                 f"(robust z={latest_z:+.2f}, analysis v{analysis_version}, {ALGORITHM_VERSION})."
             ),
             detection_rule_id="rule.baseline_stable.v1",
