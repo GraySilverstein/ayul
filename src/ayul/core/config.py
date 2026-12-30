@@ -55,6 +55,12 @@ class Settings(BaseSettings):
     outbox_max_retries: int = 5
     outbox_lease_seconds: int = 60
 
+    # Longitudinal analysis retry scheduling
+    analysis_retry_base_delay_seconds: int = 5
+    analysis_retry_max_delay_seconds: int = 300
+    analysis_stale_lease_seconds: int = 120
+    analysis_due_dispatch_interval_seconds: int = 5
+
     # Observability
     otel_service_name: str = "ayul-api"
     otel_exporter_otlp_endpoint: str = ""

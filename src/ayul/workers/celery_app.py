@@ -76,6 +76,10 @@ celery_app.conf.update(
             "task": "ayul.longitudinal.recover_stale_jobs",
             "schedule": 30.0,
         },
+        "dispatch-due-analysis-jobs-every-5s": {
+            "task": "ayul.longitudinal.dispatch_due_jobs",
+            "schedule": float(settings.analysis_due_dispatch_interval_seconds),
+        },
     },
 )
 
@@ -519,6 +523,7 @@ def process_analysis(
             .where(
                 AnalysisJob.id == job_uuid,
                 AnalysisJob.status == JobStatus.PENDING,
+                AnalysisJob.scheduled_at <= now,
             )
             .values(
                 status=JobStatus.RUNNING,
@@ -556,6 +561,8 @@ def process_analysis(
                 }
             if existing.status == JobStatus.RUNNING:
                 return {"analysis_job_id": analysis_job_id, "status": "already_running"}
+            if existing.status == JobStatus.PENDING and existing.scheduled_at > now:
+                return {"analysis_job_id": analysis_job_id, "status": "not_yet_due"}
             return {"analysis_job_id": analysis_job_id, "status": "failed_terminal"}
 
     cfg = get_settings()
@@ -714,3 +721,56 @@ def recover_stale_jobs(lease_timeout_seconds: int = 120) -> dict[str, int]:
         session.commit()
 
     return {"requeued": requeued, "failed": failed}
+
+
+ANALYSIS_DUE_DISPATCHES = Counter(
+    "ayul_analysis_due_dispatches_total",
+    "Total due PENDING AnalysisJobs dispatched to outbox",
+)
+
+
+@celery_app.task(name="ayul.longitudinal.dispatch_due_jobs")
+def dispatch_due_jobs(batch_size: int = 20) -> dict[str, int]:
+    """Select due PENDING AnalysisJobs (scheduled_at <= now) and ensure one pending OutboxEvent exists."""
+    from ayul.infrastructure.models import AnalysisJob, OutboxEvent, OutboxStatus
+
+    now = utc_now()
+    dispatched = 0
+
+    with Session(_sync_engine) as session:
+        due_jobs = (
+            session.execute(
+                select(AnalysisJob)
+                .where(
+                    AnalysisJob.status == JobStatus.PENDING,
+                    AnalysisJob.scheduled_at <= now,
+                )
+                .order_by(AnalysisJob.scheduled_at.asc())
+                .limit(batch_size)
+                .with_for_update(skip_locked=True)
+            )
+            .scalars()
+            .all()
+        )
+        for job in due_jobs:
+            existing_ev = session.execute(
+                select(OutboxEvent.id).where(
+                    OutboxEvent.aggregate_id == job.id,
+                    OutboxEvent.event_type == "longitudinal.analysis.requested",
+                    OutboxEvent.status == OutboxStatus.PENDING,
+                )
+            ).scalar_one_or_none()
+            if existing_ev is None:
+                _enqueue_analysis_retry_outbox(
+                    session,
+                    job_id=job.id,
+                    user_id=job.user_id,
+                    trigger_scan_id=job.trigger_scan_id,
+                    idempotency_key=job.idempotency_key,
+                    attempt_count=job.attempt_count,
+                )
+                ANALYSIS_DUE_DISPATCHES.inc()
+                dispatched += 1
+        session.commit()
+
+    return {"dispatched": dispatched}
