@@ -1,0 +1,53 @@
+"""Application configuration loaded from environment variables."""
+
+from functools import lru_cache
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Typed runtime configuration for the AYUL backend."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    app_name: str = "ayul"
+    app_env: str = "development"
+    app_debug: bool = False
+    log_level: str = "INFO"
+    api_host: str = "0.0.0.0"
+    api_port: int = 8000
+
+    # Database
+    database_url: str = Field(
+        default="postgresql+asyncpg://ayul:ayul_dev_password@postgres:5432/ayul"
+    )
+    database_url_sync: str = Field(
+        default="postgresql+psycopg://ayul:ayul_dev_password@postgres:5432/ayul"
+    )
+    db_pool_size: int = 10
+    db_max_overflow: int = 20
+
+    # Redis
+    redis_url: str = "redis://redis:6379/0"
+
+    # RabbitMQ / Celery
+    rabbitmq_url: str = "amqp://ayul:ayul_dev_password@rabbitmq:5672//"
+    celery_broker_url: str = "amqp://ayul:ayul_dev_password@rabbitmq:5672//"
+    celery_result_backend: str = "redis://redis:6379/1"
+
+    # Observability
+    otel_service_name: str = "ayul-api"
+    otel_exporter_otlp_endpoint: str = ""
+    prometheus_enabled: bool = True
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """Return a cached Settings instance."""
+    return Settings()
